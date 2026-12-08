@@ -12,4 +12,4 @@ Modules:
     throttle: Sends only the newest command to each device.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

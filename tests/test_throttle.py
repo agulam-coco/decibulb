@@ -276,3 +276,39 @@ def test_a_success_resets_the_failure_count():
 
     run_queue(lamp, scenario)
     assert lamp.calls == [("brightness", 0.2), ("brightness", 0.4)]
+
+def test_recorded_state_lets_a_repeated_command_through():
+    lamp = FakeDevice("lamp")
+
+    async def scenario(queue):
+        queue.submit(Capability.POWER, False)
+        await queue.wait_idle()
+        queue.record_state(Capability.POWER, True)  # Alexa turned it back on
+        queue.submit(Capability.POWER, False)
+
+    run_queue(lamp, scenario)
+    assert lamp.calls == [("power", False), ("power", False)]
+
+
+def test_unknown_recorded_state_never_skips_the_next_command():
+    lamp = FakeDevice("lamp")
+
+    async def scenario(queue):
+        queue.submit(Capability.POWER, True)
+        await queue.wait_idle()
+        queue.record_state(Capability.POWER, None)
+        queue.submit(Capability.POWER, True)
+
+    run_queue(lamp, scenario)
+    assert lamp.calls == [("power", True), ("power", True)]
+
+
+def test_recorded_state_still_skips_commands_that_change_nothing():
+    lamp = FakeDevice("lamp")
+
+    async def scenario(queue):
+        queue.record_state(Capability.POWER, True)
+        queue.submit(Capability.POWER, True)
+
+    run_queue(lamp, scenario)
+    assert lamp.calls == []

@@ -82,6 +82,24 @@ class DeviceQueue:
         self._idle.clear()
         self._wake.set()
 
+    def record_state(self, capability: Capability, value: Any | None) -> None:
+        """Record what the device is showing right now, such as a state read from it.
+
+        Something outside decibulb, like Alexa or the Govee app, can change a
+        device without the queue knowing. Without this, a command that
+        matches the last value decibulb sent would be skipped even though
+        the device shows something else.
+
+        Args:
+            capability: Kind of state, e.g. Capability.POWER.
+            value: The device's current value, or None if unknown. None makes
+                the next command of this kind always go out.
+        """
+        if value is None:
+            self._applied.pop(capability, None)
+        else:
+            self._applied[capability] = self.device.effective_value(capability, value)
+
     async def wait_idle(self) -> None:
         """Wait until every submitted command has been sent."""
         await self._idle.wait()

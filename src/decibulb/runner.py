@@ -122,6 +122,10 @@ async def run(config: Config, profile: BoardProfile, board: Board) -> None:
                 engine.handle(event)
     finally:
         retrying.cancel()
+        try:
+            await asyncio.wait_for(engine.wait_toggles(), SHUTDOWN_TIMEOUT)
+        except TimeoutError:
+            logger.warning("Gave up on button presses still being handled")
         await _shut_down(queues, workers, devices)
 
 

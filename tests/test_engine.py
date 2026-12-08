@@ -1,5 +1,7 @@
 """Tests for decibulb.engine."""
 
+import asyncio
+
 import pytest
 
 from decibulb.config import Action, ControlMapping, Curve
@@ -10,14 +12,36 @@ from decibulb.events import ControlEvent, ControlKind
 
 
 class RecordingQueue:
-    """Stands in for DeviceQueue and records every submitted command."""
+    """Stands in for DeviceQueue and records every submitted command.
+
+    Power commands also change the fake device, so reading it back works.
+    """
 
     def __init__(self, device):
         self.device = device
         self.sent = []
+        self.recorded = []
 
     def submit(self, capability, value):
         self.sent.append((capability, value))
+        if capability is Capability.POWER:
+            self.device.on = value
+
+    def record_state(self, capability, value):
+        self.recorded.append((capability, value))
+
+    async def wait_idle(self):
+        pass
+
+
+class SlowPowerDevice(FakeDevice):
+    async def read_power(self):
+        await asyncio.sleep(10)
+
+
+class UnreadableDevice(FakeDevice):
+    async def read_power(self):
+        raise ConnectionError("no reply")
 
 
 class PowerOnlyDevice(FakeDevice):
@@ -59,6 +83,19 @@ def release(name):
     return ControlEvent(name, ControlKind.BUTTON, 0.0)
 
 
+def play(engine, *events, wait_each=True):
+    """Handle events inside an event loop, since button presses run as tasks."""
+
+    async def main():
+        for event in events:
+            engine.handle(event)
+            if wait_each:
+                await engine.wait_toggles()
+        await engine.wait_toggles()
+
+    asyncio.run(main())
+
+
 B, P = Capability.BRIGHTNESS, Capability.POWER
 
 
@@ -91,9 +128,7 @@ def test_master_scales_faders(setup):
 
 def test_master_updates_every_light_that_is_on(setup):
     engine, queues = setup
-    engine.handle(fader("fader.1", 0.8))
-    engine.handle(fader("fader.2", 0.6))
-    engine.handle(press("solo.1"))
+    play(engine, fader("fader.1", 0.8), fader("fader.2", 0.6), press("solo.1"))
     for queue in queues.values():
         queue.sent.clear()
 
@@ -104,28 +139,66 @@ def test_master_updates_every_light_that_is_on(setup):
 
 def test_button_toggles_on_press_only(setup):
     engine, queues = setup
-    engine.handle(press("solo.1"))
-    engine.handle(release("solo.1"))
-    engine.handle(press("solo.1"))
+    play(engine, press("solo.1"), release("solo.1"), press("solo.1"))
     assert queues["desk"].sent == [(P, False), (P, True)]
 
 
 def test_group_toggle_turns_all_off_if_any_are_on(setup):
     engine, queues = setup
-    engine.handle(press("solo.1"))
-    engine.handle(press("solo.8"))
+    play(engine, press("solo.1"), press("solo.8"))
     assert queues["desk"].sent[-1] == (P, False)
     assert queues["corner"].sent == [(P, False)]
-    engine.handle(press("solo.8"))
+    play(engine, press("solo.8"))
     assert queues["desk"].sent[-1] == (P, True)
     assert queues["corner"].sent[-1] == (P, True)
 
 
 def test_moving_a_fader_turns_its_light_back_on(setup):
     engine, queues = setup
-    engine.handle(press("solo.1"))
-    engine.handle(fader("fader.1", 0.5))
+    play(engine, press("solo.1"), fader("fader.1", 0.5))
     assert queues["desk"].sent == [(P, False), (P, True), (B, 0.5)]
+
+
+def test_toggle_uses_the_lights_real_state(setup):
+    engine, queues = setup
+    queues["desk"].device.on = False  # turned off by Alexa; the engine still thinks it's on
+    play(engine, press("solo.1"))
+    assert queues["desk"].sent == [(P, True)]
+    assert queues["desk"].recorded == [(P, False)]
+
+
+def test_group_toggle_uses_the_lights_real_state(setup):
+    engine, queues = setup
+    queues["desk"].device.on = False
+    queues["corner"].device.on = False
+    play(engine, press("solo.8"))
+    assert queues["desk"].sent == [(P, True)]
+    assert queues["corner"].sent == [(P, True)]
+
+
+def test_quick_presses_are_handled_in_order(setup):
+    engine, queues = setup
+    play(engine, press("solo.1"), press("solo.1"), press("solo.1"), wait_each=False)
+    assert queues["desk"].sent == [(P, False), (P, True), (P, False)]
+
+
+def test_toggle_falls_back_to_last_known_state_when_unreadable():
+    controls = {"solo.1": ControlMapping("solo.1", Action.TOGGLE_POWER, ("desk",))}
+    desk = RecordingQueue(UnreadableDevice("desk"))
+    engine = Engine(controls, {"desk": desk}, Curve.LINEAR, power={"desk": False})
+    play(engine, press("solo.1"))
+    assert desk.sent == [(P, True)]
+    # Unknown state, so the queue must not skip the command.
+    assert desk.recorded == [(P, None)]
+
+
+def test_toggle_doesnt_wait_forever_for_a_slow_read(monkeypatch):
+    monkeypatch.setattr("decibulb.engine.POWER_READ_TIMEOUT", 0.01)
+    controls = {"solo.1": ControlMapping("solo.1", Action.TOGGLE_POWER, ("desk",))}
+    desk = RecordingQueue(SlowPowerDevice("desk"))
+    engine = Engine(controls, {"desk": desk}, Curve.LINEAR)
+    play(engine, press("solo.1"))
+    assert desk.sent == [(P, False)]
 
 
 def test_color_fader(setup):

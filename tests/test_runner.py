@@ -226,3 +226,20 @@ def test_devices_that_stop_responding_are_reconnected(monkeypatch, caplog):
         ("brightness", pytest.approx(0.2**2)),
         ("brightness", pytest.approx(1.0)),
     ]
+
+def test_run_toggles_from_the_lights_state_at_the_press(monkeypatch):
+    built = {"desk": FakeDevice("desk", on=True), "corner": FakeDevice("corner")}
+    monkeypatch.setattr(runner, "create_device", lambda entry: built[entry.name])
+    controls = {"play": ControlMapping("play", Action.TOGGLE_POWER, ("desk",))}
+
+    class AlexaBoard:
+        """Turns the desk lamp off behind decibulb's back, then presses play."""
+
+        async def listen(self):
+            await asyncio.sleep(0)
+            built["desk"].on = False
+            yield None, ControlEvent("play", ControlKind.BUTTON, 1.0)
+
+    asyncio.run(runner.run(make_config(controls), R24, AlexaBoard()))
+
+    assert built["desk"].calls == [("power", True)]

@@ -9,6 +9,7 @@ Functions:
     level_to_kelvin: Convert a 0.0 to 1.0 level to a color temperature.
 """
 
+import asyncio
 import colorsys
 import logging
 
@@ -22,6 +23,10 @@ logger = logging.getLogger(__name__)
 WARMEST_KELVIN = 2700
 COOLEST_KELVIN = 6500
 PERCEPTUAL_EXPONENT = 2.0  # eyes see brightness roughly as the square of light output
+# A healthy power read takes about 0.1 s. Past this, toggle from the last known state.
+POWER_READ_TIMEOUT = 2.0
+# How long a toggle waits for its commands to go out before the next press is handled.
+TOGGLE_SEND_TIMEOUT = 2.0
 
 
 def apply_curve(position: float, curve: Curve) -> float:
@@ -99,6 +104,8 @@ class Engine:
         self._levels = {name: 1.0 for name in queues}
         power = power or {}
         self._power = {name: power.get(name, True) for name in queues}
+        self._toggles: set[asyncio.Task] = set()
+        self._toggle_lock = asyncio.Lock()  # one toggle at a time, in press order
 
     def add_device(self, name: str, queue: DeviceQueue, on: bool = True) -> None:
         """Start controlling a device, or resume one that reconnected.
@@ -137,7 +144,11 @@ class Engine:
 
         if mapping.action is Action.TOGGLE_POWER:
             if event.kind is ControlKind.BUTTON and event.pressed and names:
-                self._toggle(names)
+                # Reading the lights takes a moment, so toggle in the background
+                # instead of holding up the faders.
+                task = asyncio.create_task(self._toggle(names))
+                self._toggles.add(task)
+                task.add_done_callback(self._toggles.discard)
             return
 
         if event.kind is not ControlKind.FADER:
@@ -176,12 +187,55 @@ class Engine:
         """Return a device's brightness from its fader level and the master."""
         return apply_curve(self._levels[name] * self.master, self._curve)
 
-    def _toggle(self, names: list[str]) -> None:
-        """Turn the devices off if any are on, otherwise turn them all on."""
-        turn_on = not any(self._power[name] for name in names)
-        for name in names:
-            self._power[name] = turn_on
-            self._submit(name, Capability.POWER, turn_on)
+    async def wait_toggles(self) -> None:
+        """Wait until every button press so far has been handled."""
+        while self._toggles:
+            await asyncio.gather(*self._toggles, return_exceptions=True)
+
+    async def _toggle(self, names: list[str]) -> None:
+        """Turn the devices off if any are on, otherwise turn them all on.
+
+        Reads each light's real power state first, since Alexa or the Govee
+        app may have changed it since decibulb last did.
+        """
+        async with self._toggle_lock:
+            await self._refresh_power(names)
+            names = [name for name in names if name in self._queues]
+            if not names:
+                return
+            turn_on = not any(self._power[name] for name in names)
+            for name in names:
+                self._power[name] = turn_on
+                self._submit(name, Capability.POWER, turn_on)
+            # Let the commands go out before the next press reads the lights,
+            # so a quick double press doesn't read the old state.
+            idle = [self._queues[name].wait_idle() for name in names]
+            try:
+                await asyncio.wait_for(asyncio.gather(*idle), TOGGLE_SEND_TIMEOUT)
+            except TimeoutError:
+                logger.warning("Power commands for %s are taking a while", ", ".join(names))
+
+    async def _refresh_power(self, names: list[str]) -> None:
+        """Update the remembered power state of each device from the device itself."""
+        states = await asyncio.gather(*(self._read_power(name) for name in names))
+        for name, on in zip(names, states):
+            queue = self._queues.get(name)
+            if queue is None:  # disconnected while reading
+                continue
+            if on is not None and on != self._power[name]:
+                logger.debug("%s was turned %s outside decibulb", name, "on" if on else "off")
+                self._power[name] = on
+            # Unknown (None) makes the queue send the next power command no matter what.
+            queue.record_state(Capability.POWER, on)
+
+    async def _read_power(self, name: str) -> bool | None:
+        """Ask a device whether it's on. None if it can't tell or doesn't answer in time."""
+        device = self._queues[name].device
+        try:
+            return await asyncio.wait_for(device.read_power(), POWER_READ_TIMEOUT)
+        except (ConnectionError, TimeoutError) as err:
+            logger.warning("Couldn't read whether %s is on, using last known state: %s", name, err)
+            return None
 
     def _submit(self, name: str, capability: Capability, value: object) -> None:
         """Queue a command if the device supports it."""
